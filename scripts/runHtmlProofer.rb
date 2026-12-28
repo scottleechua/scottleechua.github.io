@@ -18,23 +18,26 @@ require "uri"
 #
 # Links to social sites that always block bots are not requested here at all: they
 # answer HTTP libraries with a login wall (200) even for deleted accounts. They go
-# straight to stage 2, which opens them in a real browser ("browser"). Bluesky
-# profiles also answer 200 for missing accounts; stage 2 looks them up in the
-# Bluesky API instead ("bluesky"). Share buttons (tweet / post / share dialogs)
+# straight to stage 2, which opens them in a real browser ("browser"). Bluesky and Mastodon profiles
+# use public account lookup APIs in stage 2, with browser fallback when inconclusive. Share buttons (tweet / post / share dialogs)
 # aren't pages that can go missing, so they aren't checked at all.
 
 BROKEN_EXTERNAL_FILE = "tmp/broken-external-links.json"
+# Remove stale reports when starting a new audit; retain completed verification cache.
+FileUtils.rm_f([BROKEN_EXTERNAL_FILE, "tmp/link-report.json", "tmp/link-report.html", "tmp/link-report-summary.json"])
 
 # Hosts (and their subdomains) that always block bots.
 UNVERIFIABLE_HOSTS = %w[linkedin.com instagram.com facebook.com twitter.com x.com].freeze
 UNVERIFIABLE_URL = %r{\Ahttps?://([^/?#]+\.)?(#{UNVERIFIABLE_HOSTS.map { |h| Regexp.escape(h) }.join("|")})(?=[/:?#]|\z)}i
 BLUESKY_PROFILE_URL = %r{\Ahttps?://bsky\.app/profile/[^/?#]+}i
+MASTODON_PROFILE_URL = %r{\Ahttps?://[^/?#]+/@[\w.-]+/?(?:[?#].*)?\z}i
 SHARE_URL = %r{\Ahttps?://((www\.)?(twitter|x)\.com/intent/|(www\.)?facebook\.com/(dialog|sharer)|bsky\.app/intent/)}i
 
 # How stage 2 should check a link, or nil if stage 1 checks it.
 def stage2_check(url)
     return nil if url.match?(SHARE_URL)
     return "bluesky" if url.match?(BLUESKY_PROFILE_URL)
+    return "mastodon" if url.match?(MASTODON_PROFILE_URL)
     return "browser" if url.match?(UNVERIFIABLE_URL)
     nil
 end
@@ -61,6 +64,7 @@ options = {
         # Checked by stage 2 instead (see stage2_check).
         UNVERIFIABLE_URL,
         BLUESKY_PROFILE_URL,
+        MASTODON_PROFILE_URL,
     ],
     # Absolute links to this site are checked against _site, not the live site,
     # so a link to a page that no longer exists (or doesn't exist yet) fails.

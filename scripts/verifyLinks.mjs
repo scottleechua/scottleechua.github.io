@@ -1,206 +1,96 @@
-// Stage 2 of the link checker.
-//
-// Stage 1 (scripts/runHtmlProofer.rb) writes the external-link failures to
-// tmp/broken-external-links.json, along with the social links it skipped. This
-// script reads them and checks each URL again:
-//   * Bluesky profiles ("check": "bluesky") are looked up in the public Bluesky
-//     API, which says plainly whether the account exists.
-//   * Everything else is visited in a real Chrome. Some bot-blockers reject HTTP
-//     libraries (LinkedIn 999, Cloudflare 403, login walls, rate-limits). These
-//     pages usually load correctly in a real browser. Thus a link that still fails
-//     here is probably dead. Instagram and Facebook answer 200 even for removed
-//     profiles, so their pages are also read for a "not available" message.
-//
-// Exits with 1 if any link is dead, so `make proof` fails. Links that can't be
-// verified (timeouts, blocked even in a real browser) and profiles that only
-// appear removed are reported but don't fail.
-// The full results are written to tmp/link-report.json.
+// Stage 2: verify HTMLProofer candidates locally using public APIs and installed Chrome.
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import puppeteer from 'puppeteer-core';
+import { CACHE_VERSION, DEFAULTS, htmlReport, pagesWithFindings, verifyLinks } from './lib/linkVerifier.mjs';
 
-import { readFileSync, writeFileSync } from "node:fs";
-import puppeteer from "puppeteer-core";
+const HELP = 'Usage: node scripts/verifyLinks.mjs [--fresh] [--healthy-days 14] [--broken-days 1] [--uncertain-days 1]\n' +
+  '  [--input tmp/broken-external-links.json] [--out tmp/link-report.json]\n' +
+  '  [--cache tmp/link-verification-cache.json] [--concurrency 4] [--timeout 30]\n' +
+  'Uses installed Google Chrome; set CHROME_PATH for another installation. No browser download or cloud service.\n';
 
-const INPUT = "tmp/broken-external-links.json";
-const REPORT = "tmp/link-report.json";
-const CHROME =
-  process.env.CHROME_PATH ||
-  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-const CONCURRENCY = 4;
-const TIMEOUT = 30000;
-// How long to wait for Instagram / Facebook to render a profile or an error.
-const RENDER_TIMEOUT = 10000;
-
-// Only these codes mean "definitely gone". For all other pages that the browser
-// can reach (403 / 429 / 999 / login walls), the script treats the link as alive
-// but blocked by a bot-blocker.
-const DEAD_STATUS = new Set([404, 410]);
-const DEAD_NET =
-  /ERR_NAME_NOT_RESOLVED|ERR_CONNECTION_REFUSED|ERR_ADDRESS_UNREACHABLE|ERR_CONNECTION_CLOSED|ERR_SSL|ERR_CERT|ERR_NAME_/;
-
-// What Instagram and Facebook show, with HTTP 200, for a profile that's gone.
-// Facebook shows the same message for private or restricted pages, and either
-// site can reword it, so a match is reported as REMOVED, not DEAD.
-const REMOVED_MARKERS = [
-  { host: /(^|\.)instagram\.com$/, title: /isn['’]t available/i },
-  { host: /(^|\.)facebook\.com$/, text: /This content isn['’]t available/i },
-];
-
-let items;
-try {
-  items = JSON.parse(readFileSync(INPUT, "utf8"));
-} catch {
-  console.log(`Stage 2: no ${INPUT} — nothing to verify.`);
-  process.exit(0);
-}
-
-if (!items.length) {
-  console.log("Stage 2: no external links were flagged. ✓");
-  writeFileSync(REPORT, "[]\n");
-  process.exit(0);
-}
-
-// Remove duplicates. The same link can be on many pages.
-const byUrl = new Map();
-for (const it of items) {
-  if (!byUrl.has(it.url)) {
-    byUrl.set(it.url, { paths: new Set(), check: it.check || "browser", stage1: it.check ? "not checked" : `HTTP ${it.status}` });
+function optionsFrom(argv) {
+  const options = { ...DEFAULTS, input: 'tmp/broken-external-links.json', out: 'tmp/link-report.json', cacheFile: 'tmp/link-verification-cache.json' };
+  const flags = { '--healthy-days': 'healthyDays', '--broken-days': 'brokenDays', '--uncertain-days': 'uncertainDays', '--concurrency': 'concurrency', '--timeout': 'timeoutMs' };
+  for (let i = 0; i < argv.length; i++) {
+    const flag = argv[i];
+    if (flag === '--fresh') options.fresh = true;
+    else if (['--input','--out','--cache'].includes(flag)) {
+      const value = argv[++i];
+      if (!value || value.startsWith('--')) throw new Error('Missing value for ' + flag);
+      options[{ '--input': 'input', '--out': 'out', '--cache': 'cacheFile' }[flag]] = value;
+    } else if (flags[flag]) {
+      const value = Number(argv[++i]);
+      if (!Number.isFinite(value) || value <= 0 || (flag === '--concurrency' && !Number.isInteger(value))) throw new Error('Invalid value for ' + flag);
+      options[flags[flag]] = flag === '--timeout' ? value * 1000 : value;
+    } else throw new Error('Unknown option: ' + flag);
   }
-  if (it.path) byUrl.get(it.url).paths.add(it.path);
+  return options;
 }
 
-console.log(`Stage 2: re-checking ${byUrl.size} link(s)...\n`);
-
-const results = [];
-
-function record(url, { paths, stage1 }, { verdict, detail }) {
-  results.push({ url, verdict, detail, stage1, paths: [...paths] });
-  const tag = { DEAD: "✗ DEAD   ", ALIVE: "✓ alive  ", REMOVED: "? removed", UNKNOWN: "? maybe  " }[verdict];
-  console.log(`  ${tag}  ${url}  (${detail})`);
+function writeAtomic(filename, text) {
+  mkdirSync(dirname(filename), { recursive: true });
+  const temporary = filename + '.' + process.pid + '.tmp';
+  writeFileSync(temporary, text);
+  renameSync(temporary, filename);
 }
 
-async function checkBluesky(url) {
-  const actor = decodeURIComponent(new URL(url).pathname.split("/")[2]);
+function writeReports(options, results, summary) {
+  writeAtomic(options.out, JSON.stringify(results, null, 2) + '\n');
+  writeAtomic(join(dirname(options.out), 'link-report-summary.json'), JSON.stringify(summary, null, 2) + '\n');
+  writeAtomic(join(dirname(options.out), 'link-report.html'), htmlReport(results, summary));
+}
+
+function printFindings(results, selected, heading) {
+  const pages = pagesWithFindings(results, selected);
+  if (!pages.length) return;
+  console.log('\n' + heading);
+  for (const [source, urls] of pages) {
+    console.log('  ' + source);
+    for (const row of urls.values()) console.log('    ' + row.url + ' — ' + row.detail +
+      (row.lines.size ? ' (line ' + [...row.lines].sort((a,b) => a-b).join(', ') + ')' : ''));
+  }
+}
+
+async function main() {
+  if (process.argv.slice(2).some(arg => ['--help','-h'].includes(arg))) { console.log(HELP); return; }
+  let options;
+  try { options = optionsFrom(process.argv.slice(2)); }
+  catch (error) { console.error(error.message + '\n' + HELP); process.exitCode = 2; return; }
   try {
-    const resp = await fetch(
-      `https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor=${encodeURIComponent(actor)}`,
-      { signal: AbortSignal.timeout(TIMEOUT) }
-    );
-    if (resp.ok) return { verdict: "ALIVE", detail: "profile found in Bluesky API" };
-    const body = await resp.json().catch(() => ({}));
-    // 400 is the API's answer for a handle or account that doesn't exist (or is
-    // deactivated or suspended).
-    if (resp.status === 400) return { verdict: "DEAD", detail: `Bluesky API: ${body.message || "profile not found"}` };
-    return { verdict: "UNKNOWN", detail: `Bluesky API: HTTP ${resp.status}` };
-  } catch (err) {
-    return { verdict: "UNKNOWN", detail: `Bluesky API: ${String(err?.message || err).split("\n")[0]}` };
-  }
-}
-
-// Runs check(url, entry) over entries, CONCURRENCY at a time.
-async function runAll(entries, check) {
-  const queue = [...entries];
-  async function worker() {
-    while (queue.length) {
-      const [url, entry] = queue.shift();
-      record(url, entry, await check(url, entry));
-    }
-  }
-  await Promise.all(Array.from({ length: CONCURRENCY }, worker));
-}
-
-const entries = [...byUrl.entries()];
-const blueskyEntries = entries.filter(([, e]) => e.check === "bluesky");
-const browserEntries = entries.filter(([, e]) => e.check !== "bluesky");
-
-await runAll(blueskyEntries, checkBluesky);
-
-let browser;
-if (browserEntries.length) {
-  try {
-    browser = await puppeteer.launch({
-      executablePath: CHROME,
-      headless: true,
-      args: ["--no-sandbox", "--disable-blink-features=AutomationControlled"],
-    });
-  } catch (err) {
-    // Without a browser, links that failed stage 1 stay failed; social links
-    // stay unverified.
-    console.log(`Stage 2 browser unavailable: ${String(err?.message || err).split("\n")[0]}`);
-    for (const [url, entry] of browserEntries) {
-      const verdict = entry.stage1 === "not checked" ? "UNKNOWN" : "DEAD";
-      record(url, entry, { verdict, detail: `not opened in Chrome (stage 1: ${entry.stage1})` });
-    }
-  }
-}
-
-if (browser) {
-  // Use the installed Chrome's own user agent, minus the "HeadlessChrome"
-  // giveaway, so the claimed version always matches the real browser.
-  const userAgent = (await browser.userAgent()).replace("HeadlessChrome", "Chrome");
-
-  async function checkInBrowser(url) {
-    const page = await browser.newPage();
-    await page.setUserAgent(userAgent);
-    await page.setViewport({ width: 1280, height: 800 });
+    let items;
+    try { items = JSON.parse(readFileSync(options.input, 'utf8')); }
+    catch { throw new Error('Stage-one results are missing, unreadable, or invalid JSON; run stage 1 first'); }
+    let cache = {};
     try {
-      const resp = await page.goto(url, { waitUntil: "domcontentloaded", timeout: TIMEOUT });
-      const status = resp ? resp.status() : 0;
-      if (DEAD_STATUS.has(status)) return { verdict: "DEAD", detail: `HTTP ${status}` };
-
-      const markers = REMOVED_MARKERS.find((m) => m.host.test(new URL(url).hostname));
-      if (markers) {
-        // The profile or the error message is rendered by script; wait for one.
-        await page
-          .waitForFunction(
-            () =>
-              document.querySelector('meta[property="og:title"]') ||
-              /isn['’]t available/i.test(document.title + " " + (document.body?.innerText || "")),
-            { timeout: RENDER_TIMEOUT }
-          )
-          .catch(() => {});
-        const { title, text } = await page.evaluate(() => ({
-          title: document.title,
-          text: document.body?.innerText || "",
-        }));
-        if ((markers.title && markers.title.test(title)) || (markers.text && markers.text.test(text))) {
-          return { verdict: "REMOVED", detail: `HTTP ${status}, page says the profile isn't available` };
-        }
-      }
-      return { verdict: "ALIVE", detail: `HTTP ${status}` };
-    } catch (err) {
-      const msg = String(err?.message || err).split("\n")[0];
-      if (DEAD_NET.test(msg)) return { verdict: "DEAD", detail: msg };
-      // Timeouts or other errors: the site is slow, or it blocks even a real browser.
-      return { verdict: "UNKNOWN", detail: /[Tt]imeout|ERR_TIMED_OUT/.test(msg) ? "timed out" : msg };
-    } finally {
-      await page.close();
+      const stored = JSON.parse(readFileSync(options.cacheFile, 'utf8'));
+      if (stored.version === CACHE_VERSION && stored.entries && typeof stored.entries === 'object' && !Array.isArray(stored.entries)) cache = stored.entries;
+      else console.log('Ignoring an obsolete verification cache.');
+    } catch (error) {
+      if (error.code !== 'ENOENT') console.log('Ignoring an unreadable verification cache.');
     }
-  }
-
-  await runAll(browserEntries, checkInBrowser);
-  await browser.close();
-}
-
-results.sort((a, b) => a.url.localeCompare(b.url));
-writeFileSync(REPORT, JSON.stringify(results, null, 2) + "\n");
-
-const by = (verdict) => results.filter((r) => r.verdict === verdict);
-const [dead, alive, removed, unknown] = ["DEAD", "ALIVE", "REMOVED", "UNKNOWN"].map(by);
-
-console.log(
-  `\nStage 2 summary: ${alive.length} alive, ${dead.length} dead, ${removed.length} appear removed, ` +
-    `${unknown.length} unknown. Full report: ${REPORT}`
-);
-
-function list(heading, recs) {
-  if (!recs.length) return;
-  console.log(`\n${heading}`);
-  for (const r of recs) {
-    console.log(`  ${r.url}  (${r.detail})`);
-    for (const p of r.paths) console.log(`      on ${p}`);
+    const outcome = await verifyLinks(items, { ...options, cache }, {
+      launch: () => puppeteer.launch({ headless: true, protocolTimeout: options.timeoutMs,
+        ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }) }),
+    });
+    const summary = { ...outcome.summary, completedAt: new Date().toISOString(),
+      cacheDays: { healthy: options.healthyDays, broken: options.brokenDays, uncertain: options.uncertainDays } };
+    writeReports(options, outcome.results, summary);
+    writeAtomic(options.cacheFile, JSON.stringify({ version: CACHE_VERSION, entries: outcome.cache }, null, 2) + '\n');
+    console.log('Stage 2: ' + summary.counts.DEAD + ' broken, ' + summary.counts.UNKNOWN + ' uncertain, ' + summary.counts.ALIVE +
+      ' verified (' + summary.cached + ' cached). ' + summary.status + '.');
+    printFindings(outcome.results, 'DEAD', 'Pages with broken links:');
+    printFindings(outcome.results, 'UNKNOWN', 'Pages with uncertain links:');
+    console.log('\nReports: ' + options.out + ' and ' + join(dirname(options.out), 'link-report.html'));
+    if (summary.status === 'incomplete') console.log('Chrome verification could not finish. Fix the local browser setup and rerun.');
+    process.exitCode = outcome.exitCode;
+  } catch (error) {
+    const summary = { status: 'failed', error: error.message, completedAt: new Date().toISOString() };
+    // Replace old findings so stale successful output cannot masquerade as this run.
+    writeReports(options, [], summary);
+    console.error('Stage 2 failed: ' + error.message);
+    process.exitCode = 2;
   }
 }
-list("✗ Probably-dead links (fix or remove):", dead);
-list("? Profiles that appear removed, or are private (check by hand):", removed);
-list("? Could not verify (timeout / blocked even in a real browser):", unknown);
 
-process.exit(dead.length ? 1 : 0);
+await main();

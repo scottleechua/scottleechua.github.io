@@ -12,4 +12,4 @@ init:
 proof:
 	bundle exec jekyll build
 	ruby scripts/runHtmlProofer.rb
-	node scripts/verifyLinks.mjs
+	node scripts/verifyLinks.mjs $(LINK_CHECK_ARGS)
